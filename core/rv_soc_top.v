@@ -1013,10 +1013,12 @@ module rv_soc_top #(
    // init'd from mem.even/odd) is served here; the DDR region at BASE goes to the L2 (rv_l2), and
    // its misses and write-backs out on the ddr_* port -- the sim TB's model, or the FPGA's crossing
    // into the DDR4 controller. The caches are PIPT so they fill/write either region transparently.
+   // Below DRAM and outside the SRAM is no memory: a page-table walk or a fetch reads zeros there,
+   // served here too. The L2 would answer with the line 4 GiB above (dram_axi).
    // (lmem is $readmemh-loadable.)
    localparam LSIZE = 1<<LRAM_LG2;
    wire [63:0] m_pa       = {{6{1'b0}}, m_q_addr} << 6;     // physical byte addr of the line
-   wire        m_is_local = (m_pa >= LBASE) && (m_pa < LBASE + LSIZE);
+   wire        m_is_local = m_pa < BASE;
 
    // local SRAM responder (on-chip BRAM). Stored as 512-bit LINES (the port is line-granular)
    // so it infers a clean single-read/single-write BRAM -- a byte array with a 64-byte for-loop
@@ -1037,6 +1039,7 @@ module rv_soc_top #(
 `endif
    wire [LAW-1:0] l_line = m_q_addr - LLBASE;    // local line index
    reg            l_busy, l_rd, l_wd;           // taken; a read's beats / a write's done owed
+   reg            l_mem;                         // the line taken is the SRAM's (else it reads as zeros)
    reg            l_ld, l_ld2;                   // the line is read out of lmem / into l_q2 this cycle
    reg  [MIDW-1:0] l_id;
    reg  [1:0]     l_beat;
@@ -1049,17 +1052,18 @@ module rv_soc_top #(
    always @(posedge clk) begin
       if (l_take) begin
          // lmem has NLLINE entries, so a LAW-bit (58) index at the array bracket is a silent
-         // truncation -- an out-of-range line would WRAP onto a valid one. m_is_local bounds
-         // l_line, so narrow explicitly and assert the precondition rather than trust it.
-         if (|l_line[LAW-1:LLW])
+         // truncation -- an out-of-range line would WRAP onto a valid one. A read may be out of
+         // range (l_mem); a write may not, since the caches hold no dirty line there: assert that.
+         if (m_q_we && |l_line[LAW-1:LLW])
             $fatal(1, "rv_soc_top: local SRAM line %h out of range (NLLINE=%0d)", l_line, NLLINE);
          if (m_q_we && m_q_wmask != {64{1'b1}})
             $fatal(1, "rv_soc_top: a partial-line write to the local SRAM (mask %h)", m_q_wmask);
          if (m_q_we) lmem[l_line[LLW-1:0]] <= m_q_wdata;
          else        l_q <= lmem[l_line[LLW-1:0]];
          l_id <= m_q_id;
+         l_mem <= ~|l_line[LAW-1:LLW];
       end
-      l_q2 <= l_q;
+      l_q2 <= l_mem ? l_q : 512'd0;
       if (reset) begin l_busy <= 1'b0; l_rd <= 1'b0; l_wd <= 1'b0; l_ld <= 1'b0; l_ld2 <= 1'b0; end
       else begin
          l_ld <= l_take & ~m_q_we;
@@ -1074,9 +1078,12 @@ module rv_soc_top #(
       end
    end
 
-   // the L2: requests outside the SRAM; its own below, on the external DDR port
+   // the L2: DRAM's requests; its own below, on the external DDR port
    wire           l2_q_ready;
    assign m_q_ready = m_is_local ? ~l_busy : l2_q_ready;
+`include "dram_window.vh"
+   always @(posedge clk) if (!reset & m_q_valid & ~m_is_local & ~dram_ok(m_pa))
+      $fatal(1, "rv_soc_top: the L2 is asked for pa=%h, outside DRAM", m_pa);
    // with the trace store the L2 is 1 MiB: the store's rows take the other half of the URAM column
 `ifndef SMOLRV64_FRING
    localparam integer L2SB = 11;
